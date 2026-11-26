@@ -4,6 +4,7 @@ import { error } from '../../utils/response';
 import { handlePrismaError } from '../../utils/prismaError';
 import { serializeMoney } from '../../utils/invoice';
 import { renderInvoicePdf } from '../../utils/pdf';
+import { BASE_CURRENCY, missingExchangeRate, toBase } from './shared';
 import { invoiceInclude } from './shared';
 
 export const getInvoicePdf = async (req: Request, res: Response) => {
@@ -37,16 +38,19 @@ export const getAgingReport = async (req: Request, res: Response) => {
     });
 
     const byCustomer = new Map<string, any>();
-    const totals = { current: 0, days0To30: 0, days31To60: 0, days61To90: 0, days90Plus: 0, totalOutstanding: 0, invoiceCount: 0 };
+    // Amounts are converted to the base currency (INR) with each invoice's exchange rate, so
+    // customers billed in USD and INR can be bucketed and totalled together.
+    const totals = { currency: BASE_CURRENCY, current: 0, days0To30: 0, days31To60: 0, days61To90: 0, days90Plus: 0, totalOutstanding: 0, invoiceCount: 0, invoicesWithoutExchangeRate: 0 };
 
     for (const invoice of invoices) {
-      const outstanding = serializeMoney(invoice.outstandingAmount);
-      if (outstanding <= 0) continue;
+      if (serializeMoney(invoice.outstandingAmount) <= 0) continue;
+      const outstanding = toBase(invoice.outstandingAmount, invoice);
       const key = invoice.customerId;
       const row = byCustomer.get(key) || {
         customerId: key,
         customerName: invoice.customer?.name || 'Unknown',
-        currency: invoice.currency,
+        currency: BASE_CURRENCY,
+        invoicesWithoutExchangeRate: 0,
         current: 0,
         days0To30: 0,
         days31To60: 0,
@@ -62,8 +66,9 @@ export const getAgingReport = async (req: Request, res: Response) => {
       row[bucket] += outstanding;
       row.totalOutstanding += outstanding;
       row.invoiceCount += 1;
+      if (missingExchangeRate(invoice)) { row.invoicesWithoutExchangeRate += 1; totals.invoicesWithoutExchangeRate += 1; }
       if (dueDate < new Date(row.oldestDueDate)) row.oldestDueDate = dueDate;
-      totals[bucket as keyof typeof totals] += outstanding;
+      totals[bucket as 'current' | 'days0To30' | 'days31To60' | 'days61To90' | 'days90Plus'] += outstanding;
       totals.totalOutstanding += outstanding;
       totals.invoiceCount += 1;
       byCustomer.set(key, row);

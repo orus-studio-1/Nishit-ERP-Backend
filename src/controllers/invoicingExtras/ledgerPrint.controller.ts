@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
 import { success, error } from '../../utils/response';
 import { handlePrismaError } from '../../utils/prismaError';
+import { withVoucherNumbers } from '../../services/accounting/voucherNumbers';
 import { serializeMoney } from '../../utils/invoice';
 
 export const getLedgerEntries = async (req: Request, res: Response) => {
@@ -12,7 +13,10 @@ export const getLedgerEntries = async (req: Request, res: Response) => {
       include: { account: { select: { code: true, name: true, type: true } } },
       orderBy: { postingDate: 'desc' },
     });
-    return success(res, entries.map((entry: any) => ({ ...entry, debit: serializeMoney(entry.debit), credit: serializeMoney(entry.credit) })));
+    // debit/credit are in the document's currency; debitBase/creditBase are the rupee values the
+    // books use. voucherNo is the document number (e.g. INV-2026-00004).
+    const rows = await withVoucherNumbers(entries as any[]);
+    return success(res, rows.map((entry: any) => ({ ...entry, debit: serializeMoney(entry.debit), credit: serializeMoney(entry.credit), debitBase: serializeMoney(entry.debitBase), creditBase: serializeMoney(entry.creditBase), exchangeRate: Number(entry.exchangeRate) })));
   } catch (err: any) {
     return handlePrismaError(res, err);
   }

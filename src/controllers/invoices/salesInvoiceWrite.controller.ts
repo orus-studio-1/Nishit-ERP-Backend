@@ -5,11 +5,11 @@ import { success, error } from '../../utils/response';
 import { handlePrismaError } from '../../utils/prismaError';
 import { calculateInvoiceTotals } from '../../utils/invoice';
 import { audit } from '../../utils/erp';
-import { invoiceInclude, invoiceResponse, nextDocumentNo, normalizeInvoiceItems } from './shared';
+import { invoiceInclude, invoiceResponse, nextDocumentNo, normalizeInvoiceItems, resolveExchangeRate } from './shared';
 
 export const createInvoice = async (req: Request, res: Response) => {
   try {
-    const { customerId, salesOrderId, date, dueDate, items = [], notes, terms, currency, discount, assignedToId, tags = [] } = req.body;
+    const { customerId, salesOrderId, date, dueDate, items = [], notes, terms, currency, exchangeRate, discount, assignedToId, tags = [] } = req.body;
     if (!customerId) return error(res, 'customerId is required', 400);
     if (!items.length) return error(res, 'At least one invoice item is required', 400);
     const userId = (req as any).user?.id;
@@ -35,6 +35,7 @@ export const createInvoice = async (req: Request, res: Response) => {
           outstandingAmount: totals.grandTotal,
           amountPaid: new Prisma.Decimal(0),
           currency: currency || 'INR',
+          exchangeRate: resolveExchangeRate(currency || 'INR', exchangeRate),
           notes,
           terms,
           createdById: userId,
@@ -181,7 +182,7 @@ export const createInvoiceFromDeliveryNote = async (req: Request, res: Response)
 
 export const updateInvoice = async (req: Request, res: Response) => {
   try {
-    const { items, discount, date, dueDate, tags, ...data } = req.body;
+    const { items, discount, date, dueDate, tags, exchangeRate, ...data } = req.body;
     const invoice = await prisma.$transaction(async (tx) => {
       const existing = await tx.salesInvoice.findUnique({ where: { id: req.params.id } });
       if (!existing) throw new Error('Invoice not found');
@@ -196,6 +197,7 @@ export const updateInvoice = async (req: Request, res: Response) => {
         data: {
           ...data,
           ...(Array.isArray(tags) ? { tags } : {}),
+          ...(exchangeRate !== undefined || data.currency !== undefined ? { exchangeRate: resolveExchangeRate(data.currency ?? existing.currency, exchangeRate ?? existing.exchangeRate) } : {}),
           ...(date ? { date: new Date(date) } : {}),
           ...(dueDate ? { dueDate: new Date(dueDate) } : {}),
           ...(totals ? {

@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { withRowLock } from '../../utils/withRowLock';
+import { indianFiscalYearFor, monthlyPeriods, postingDayKey } from './fiscalCalendar';
 
 const D = Prisma.Decimal;
 type Tx = any;
@@ -23,37 +24,33 @@ export type LedgerLineInput = {
 };
 
 async function fiscalContext(tx: Tx, postingDate: Date) {
+  // Match by the posting's calendar day in the business time zone (see fiscalCalendar.ts).
+  const day = postingDayKey(postingDate);
+  const dayLabel = day.toISOString().slice(0, 10);
   let fiscalYear = await tx.fiscalYear.findFirst({
-    where: { startDate: { lte: postingDate }, endDate: { gte: postingDate }, isActive: true },
+    where: { startDate: { lte: day }, endDate: { gte: day }, isActive: true },
     include: { periods: true },
   });
   if (!fiscalYear) {
     // A standalone ERP must be usable before the accounting settings page is
     // visited. Serialize first-use setup so concurrent inventory postings do
     // not create duplicate fiscal years.
-    await tx.$executeRawUnsafe('SELECT pg_advisory_xact_lock(hashtext($1))', `fiscal-year:${postingDate.getFullYear()}`);
+    const year = indianFiscalYearFor(postingDate);
+    await tx.$executeRawUnsafe('SELECT pg_advisory_xact_lock(hashtext($1))', `fiscal-year:${year.name}`);
     fiscalYear = await tx.fiscalYear.findFirst({
-      where: { startDate: { lte: postingDate }, endDate: { gte: postingDate }, isActive: true },
+      where: { startDate: { lte: day }, endDate: { gte: day }, isActive: true },
       include: { periods: true },
     });
     if (!fiscalYear) {
-      const startYear = postingDate.getMonth() >= 3 ? postingDate.getFullYear() : postingDate.getFullYear() - 1;
-      const startDate = new Date(startYear, 3, 1, 0, 0, 0, 0);
-      const endDate = new Date(startYear + 1, 2, 31, 23, 59, 59, 999);
-      const periods = Array.from({ length: 12 }, (_, index) => {
-        const periodStart = new Date(startYear, 3 + index, 1);
-        const periodEnd = new Date(startYear, 4 + index, 0, 23, 59, 59, 999);
-        return { name: periodStart.toLocaleString('en-IN', { month: 'short', year: 'numeric' }), startDate: periodStart, endDate: periodEnd };
-      });
       fiscalYear = await tx.fiscalYear.create({
-        data: { name: `FY ${startYear}-${String(startYear + 1).slice(-2)}`, startDate, endDate, isActive: true, isClosed: false, periods: { create: periods } },
+        data: { name: year.name, startDate: year.startDate, endDate: year.endDate, isActive: true, isClosed: false, periods: { create: monthlyPeriods(year.startDate, year.endDate) } },
         include: { periods: true },
       });
     }
   }
   if (fiscalYear.isClosed) throw new Error(`Fiscal year ${fiscalYear.name} is closed`);
-  const period = fiscalYear.periods.find((p: any) => p.startDate <= postingDate && p.endDate >= postingDate);
-  if (!period) throw new Error(`No accounting period exists for ${postingDate.toISOString().slice(0, 10)} in fiscal year ${fiscalYear.name}`);
+  const period = fiscalYear.periods.find((p: any) => p.startDate <= day && p.endDate >= day);
+  if (!period) throw new Error(`No accounting period exists for ${dayLabel} in fiscal year ${fiscalYear.name}`);
   if (period?.isClosed) throw new Error(`Accounting period ${period.name} is closed`);
   return { fiscalYearId: fiscalYear.id, periodId: period.id };
 }
@@ -182,6 +179,12 @@ export async function reverseLedgerForVoucher(tx: Tx, voucherType: any, voucherI
       remarks: `Reversal of ${row.voucherType} ${row.voucherId}`,
     })),
   });
-  await tx.generalLedgerEntry.updateMany({ where: { voucherType, voucherId, isCancelled: false }, data: { isCancelled: true } });
+  // Mark the original lines AND the reversal lines just posted as cancelled. Reports and balances
+  // skip cancelled lines, so the pair drops out together and the voucher nets to zero. (Marking
+  // only the originals left the reversal behind, i.e. a negative copy of the voucher in the books.)
+  await tx.generalLedgerEntry.updateMany({
+    where: { voucherId, isCancelled: false, OR: [{ voucherType }, { voucherType: 'CANCELLATION', isReversal: true }] },
+    data: { isCancelled: true },
+  });
   await recomputeAccountBalances(tx, existing.map((line: any) => line.accountId));
 }

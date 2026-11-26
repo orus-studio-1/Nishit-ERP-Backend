@@ -1,9 +1,10 @@
-﻿import { Request, Response } from 'express';
+import { Request, Response } from 'express';
 import prisma from '../lib/prisma';
 import { success } from '../utils/response';
 import { handlePrismaError } from '../utils/prismaError';
 import { serializeInvoice, serializeMoney } from '../utils/invoice';
 import { AuthRequest } from '../middleware/auth';
+import { BASE_CURRENCY, toBase } from './invoices/shared';
 
 export const getDashboardStats = async (req: Request, res: Response) => {
   try {
@@ -91,12 +92,12 @@ export const getDashboardStats = async (req: Request, res: Response) => {
       prisma.opportunity.findMany({ select: { stage: true, value: true, probability: true } }),
       prisma.salesInvoice.findMany({
         where: { status: 'SUBMITTED', paymentStatus: 'PAID', date: { gte: startOfYear } },
-        select: { customerId: true, grandTotal: true, customer: { select: { name: true } } },
+        select: { customerId: true, grandTotal: true, currency: true, exchangeRate: true, customer: { select: { name: true } } },
       }),
       prisma.$queryRaw`
         SELECT
           DATE_TRUNC('month', "date") as month,
-          SUM("grandTotal") as revenue
+          SUM("grandTotal" * CASE WHEN UPPER("currency") = ${BASE_CURRENCY} THEN 1 ELSE "exchangeRate" END) as revenue
         FROM "SalesInvoice"
         WHERE status = 'SUBMITTED'
           AND "paymentStatus" = 'PAID'
@@ -106,6 +107,27 @@ export const getDashboardStats = async (req: Request, res: Response) => {
         ORDER BY month ASC
       `,
     ]);
+
+    // Invoice money figures are recomputed in the base currency (INR), converting each invoice
+    // with its own exchange rate; summing raw amounts would add USD and INR together.
+    const invoiceMoney = await prisma.salesInvoice.findMany({
+      select: { status: true, paymentStatus: true, total: true, grandTotal: true, outstandingAmount: true, currency: true, exchangeRate: true, date: true, dueDate: true },
+    });
+    const sumBase = (rows: typeof invoiceMoney, field: 'total' | 'grandTotal' | 'outstandingAmount') => rows.reduce((sum, row) => sum + toBase(row[field], row), 0);
+    const paidRows = invoiceMoney.filter((row) => row.status === 'SUBMITTED' && row.paymentStatus === 'PAID');
+    const openRows = invoiceMoney.filter((row) => row.status === 'SUBMITTED' && ['UNPAID', 'PARTIAL', 'OVERDUE'].includes(row.paymentStatus));
+    const overdueRows = openRows.filter((row) => row.dueDate && row.dueDate < now);
+    const revenueTotal = sumBase(paidRows, 'total');
+    const revenueThisMonth = sumBase(paidRows.filter((row) => row.date >= startOfMonth), 'total');
+    const statusGroups = new Map<string, { status: string; count: number; total: number; outstanding: number }>();
+    for (const row of invoiceMoney) {
+      const status = row.status === 'SUBMITTED' ? (row.paymentStatus === 'UNPAID' ? 'SENT' : row.paymentStatus) : row.status;
+      const group = statusGroups.get(status) || { status, count: 0, total: 0, outstanding: 0 };
+      group.count += 1;
+      group.total += toBase(row.grandTotal, row);
+      group.outstanding += toBase(row.outstandingAmount, row);
+      statusGroups.set(status, group);
+    }
 
     const lowStock = lowStockProducts.filter(p => {
       const totalQty = p.stockLevels.reduce((sum, sl) => sum + Number(sl.quantity), 0);
@@ -122,33 +144,30 @@ export const getDashboardStats = async (req: Request, res: Response) => {
     }, {});
     const topCustomers = Array.from(paidInvoicesYear.reduce((map: Map<string, any>, invoice) => {
       const row = map.get(invoice.customerId) || { customerId: invoice.customerId, customerName: invoice.customer?.name || 'Unknown', revenue: 0, invoiceCount: 0 };
-      row.revenue += serializeMoney(invoice.grandTotal);
+      row.revenue += toBase(invoice.grandTotal, invoice);
       row.invoiceCount += 1;
       map.set(invoice.customerId, row);
       return map;
     }, new Map()).values()).sort((a: any, b: any) => b.revenue - a.revenue).slice(0, 8);
-    const invoiceStatus = invoiceStatusCounts.map((row) => ({
-      status: row.status === 'SUBMITTED' ? (row.paymentStatus === 'UNPAID' ? 'SENT' : row.paymentStatus) : row.status,
-      count: row._count.id,
-      total: serializeMoney(row._sum.grandTotal),
-      outstanding: serializeMoney(row._sum.outstandingAmount),
-    }));
+    void invoiceStatusCounts; // superseded by statusGroups (converted to the base currency)
+    const invoiceStatus = Array.from(statusGroups.values());
 
     return success(res, {
+      currency: BASE_CURRENCY,
       revenue: {
-        total: serializeMoney(totalRevenue._sum.total),
-        thisMonth: serializeMoney(monthRevenue._sum.total),
+        total: revenueTotal,
+        thisMonth: revenueThisMonth,
       },
       expenses: {
         total: Number(totalExpenses._sum.total || 0),
       },
       pendingInvoices: {
-        count: pendingInvoicesData._count,
-        amount: serializeMoney(pendingInvoicesData._sum.outstandingAmount),
+        count: openRows.length,
+        amount: sumBase(openRows, 'outstandingAmount'),
       },
       overdueInvoices: {
-        count: overdueInvoicesData._count,
-        amount: serializeMoney(overdueInvoicesData._sum.outstandingAmount),
+        count: overdueRows.length,
+        amount: sumBase(overdueRows, 'outstandingAmount'),
       },
       activeCustomers,
       activeEmployees,
