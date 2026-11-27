@@ -4,6 +4,7 @@ import prisma from '../../lib/prisma';
 import { success, error } from '../../utils/response';
 import { handlePrismaError } from '../../utils/prismaError';
 import { employeeInclude, getEmployeeForUser } from './shared';
+import { postPayrollAccrual, postPayrollPayment, reversePayrollAccrual } from '../../services/accounting/payrollLedger';
 
 async function nextPayrollNumber(tx: any, prefix: string) {
   const count = await tx.payrollEntry.count();
@@ -175,6 +176,10 @@ export const updatePayrollEntryStatus = async (req: Request, res: Response) => {
         slipData.paymentDate = new Date();
       }
       await tx.salarySlip.updateMany({ where: { payrollEntryId: existing.id }, data: slipData });
+      // General ledger: accrue salaries on submit, settle them when paid, reverse on cancel.
+      if (status === 'SUBMITTED') await postPayrollAccrual(tx, existing);
+      if (status === 'PAID') await postPayrollPayment(tx, existing, slipData.paymentDate);
+      if (status === 'CANCELLED' && existing.status === 'SUBMITTED') await reversePayrollAccrual(tx, existing);
       return tx.payrollEntry.update({ where: { id: existing.id }, data, include: { salarySlips: true } });
     });
     return success(res, entry, 'Payroll entry status updated');

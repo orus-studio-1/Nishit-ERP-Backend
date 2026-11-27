@@ -4,7 +4,7 @@ import prisma from '../../lib/prisma';
 import { success, error } from '../../utils/response';
 import { handlePrismaError } from '../../utils/prismaError';
 import { audit, postStockOut, resolveAndSnapshotInvoiceTaxes } from '../../utils/erp';
-import { invoiceInclude, invoiceResponse, postInvoiceLedger } from './shared';
+import { assertExchangeRateSet, invoiceInclude, invoiceResponse, postInvoiceLedger } from './shared';
 import { markSalesOrderBilled, refreshSalesOrderProgress } from '../../services/sales/salesOrder.service';
 
 export const updateInvoiceStatus = async (req: Request, res: Response) => {
@@ -18,6 +18,7 @@ export const updateInvoiceStatus = async (req: Request, res: Response) => {
       if (!existing) throw new Error('Invoice not found');
       if (status === 'SUBMITTED' || status === 'SENT') {
         if (existing.status !== 'DRAFT') throw new Error('Only draft invoices can be submitted');
+        assertExchangeRateSet(existing.currency, existing.exchangeRate, `Invoice ${existing.invoiceNo}`);
         const claimed = await tx.salesInvoice.updateMany({
           where: { id: existing.id, status: 'DRAFT' },
           data: { status: 'SUBMITTED', submittedAt: new Date(), outstandingAmount: existing.grandTotal.minus(existing.amountPaid), paymentStatus: 'UNPAID' },
@@ -38,7 +39,7 @@ export const updateInvoiceStatus = async (req: Request, res: Response) => {
           tx.paymentEntryAllocation.count({ where: { invoiceId: existing.id, paymentEntry: { status: 'SUBMITTED' } } }),
         ]);
         if (legacyPayments || submittedAllocations || existing.amountPaid.gt(0)) throw new Error('Reverse or cancel all payments allocated to this invoice before cancelling it');
-        const claimed = await tx.salesInvoice.updateMany({ where: { id: existing.id, status: 'SUBMITTED' }, data: { status: 'CANCELLED', cancelledAt: new Date(), paymentStatus: 'UNPAID' } });
+        const claimed = await tx.salesInvoice.updateMany({ where: { id: existing.id, status: 'SUBMITTED' }, data: { status: 'CANCELLED', cancelledAt: new Date(), paymentStatus: 'UNPAID', outstandingAmount: 0 } }); // a cancelled invoice is no longer owed
         if (claimed.count !== 1) throw new Error('Invoice is already being cancelled or its status changed');
         await postInvoiceLedger(tx, existing, true);
         if (!existing.deliveryNoteId) await postStockOut(tx, existing.items, existing.invoiceNo, 'Stock returned from cancelled sales invoice', undefined, true);
@@ -109,6 +110,7 @@ export const amendInvoice = async (req: Request, res: Response) => {
           outstandingAmount: existing.grandTotal,
           amountPaid: new Prisma.Decimal(0),
           currency: existing.currency,
+          exchangeRate: existing.exchangeRate,
           notes: existing.notes,
           terms: existing.terms,
           items: {
