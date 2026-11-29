@@ -13,6 +13,10 @@ router.use(authenticate);
 router.use(requireModuleAccess('projects'));
 
 router.route('/').get(getProjects).post(createProject);
+// Keep static collection routes before /:id so Express doesn't treat their names as project IDs.
+router.route('/milestones').get(getMilestones).post(createMilestone);
+router.route('/comments').get(getComments).post(createComment);
+router.delete('/comments/:id', deleteComment);
 router.route('/:id').get(getProject).put(updateProject).delete(deleteProject);
 router.post('/:id/members', addProjectMember);
 router.delete('/:id/members/:userId', removeProjectMember);
@@ -21,10 +25,6 @@ router.route('/tasks/all').get(getTasks);
 router.route('/tasks').post(createTask);
 router.route('/tasks/:id').get(getTask).put(updateTask).delete(deleteTask);
 
-router.route('/milestones').get(getMilestones).post(createMilestone);
 router.route('/milestones/:id').put(updateMilestone).delete(deleteMilestone);
-
-router.route('/comments').get(getComments).post(createComment);
-router.delete('/comments/:id', deleteComment);
 
 export default router;
