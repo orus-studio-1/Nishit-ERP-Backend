@@ -5,6 +5,16 @@ import { handlePrismaError } from '../../utils/prismaError';
 import { AuthRequest } from '../../middleware/auth';
 import { respondPaginated } from '../../utils/pagination';
 
+function validateProjectDates(startDate?: string | Date | null, endDate?: string | Date | null) {
+  const start = startDate ? (startDate instanceof Date ? startDate : new Date(startDate)) : null;
+  const end = endDate ? (endDate instanceof Date ? endDate : new Date(endDate)) : null;
+  if ((start && Number.isNaN(start.getTime())) || (end && Number.isNaN(end.getTime()))) {
+    return 'Project dates must be valid dates';
+  }
+  if (start && end && end < start) return 'Project end date cannot be before start date';
+  return null;
+}
+
 export const getProjects = async (req: Request, res: Response) => {
   try {
     const { status, search } = req.query as any;
@@ -45,6 +55,8 @@ export const getProject = async (req: Request, res: Response) => {
 export const createProject = async (req: Request, res: Response) => {
   try {
     const { name, description, status, priority, startDate, endDate, budget } = req.body;
+    const dateError = validateProjectDates(startDate, endDate);
+    if (dateError) return error(res, dateError, 400);
     const project = await prisma.project.create({
       data: {
         name, description, status, priority,
@@ -62,6 +74,13 @@ export const createProject = async (req: Request, res: Response) => {
 export const updateProject = async (req: Request, res: Response) => {
   try {
     const { name, description, status, priority, startDate, endDate, budget, progress } = req.body;
+    const existing = await prisma.project.findUnique({ where: { id: req.params.id }, select: { startDate: true, endDate: true } });
+    if (!existing) return error(res, 'Project not found', 404);
+    const dateError = validateProjectDates(
+      startDate === undefined ? existing.startDate : startDate,
+      endDate === undefined ? existing.endDate : endDate,
+    );
+    if (dateError) return error(res, dateError, 400);
     const project = await prisma.project.update({ where: { id: req.params.id }, data: {
       name, description, status, priority,
       startDate: startDate ? new Date(startDate) : startDate === null ? null : undefined,
