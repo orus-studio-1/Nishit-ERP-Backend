@@ -122,20 +122,29 @@ export const createSupplierItem = async (req: Request, res: Response) => {
   catch (err: any) { return handlePrismaError(res, err); }
 };
 
-export const getMaterialRequests = async (req: Request, res: Response) => list(res, 'materialRequest', req, req.query.status ? { status: req.query.status } : {}, { items: { include: { product: true, warehouse: true } }, purchaseOrders: true, rfqs: true });
+export const getMaterialRequests = async (req: Request, res: Response) => list(res, 'materialRequest', req, req.query.status ? { status: req.query.status } : {}, { items: { include: { product: true, warehouse: true } }, purchaseOrders: true, rfqs: true, project: { select: { id: true, name: true } } });
+
+const MATERIAL_REQUEST_TYPES = ['PURCHASE', 'TRANSFER', 'MANUFACTURE'];
+const MATERIAL_REQUEST_SOURCES = ['MANUAL', 'REORDER', 'PROJECT'];
 
 export const createMaterialRequest = async (req: Request, res: Response) => {
   try {
     const items = materialRequestItems(req.body.items);
     if (!items.length) return error(res, 'Add at least one material request item', 400);
+    const type = String(req.body.type || 'PURCHASE').toUpperCase();
+    const source = String(req.body.source || 'MANUAL').toUpperCase();
+    if (!MATERIAL_REQUEST_TYPES.includes(type)) return error(res, 'Type must be Purchase, Transfer or Manufacture', 400);
+    if (!MATERIAL_REQUEST_SOURCES.includes(source)) return error(res, 'Source must be Manual, Reorder or Project', 400);
+    if (source === 'PROJECT' && !req.body.projectId) return error(res, 'Choose the project for a project material request', 400);
+    if (type === 'TRANSFER' && items.some((item: any) => !item.warehouseId)) return error(res, 'A transfer request needs a target warehouse on every line', 400);
     const requestNo = await nextNo('materialRequest', 'requestNo', 'MR');
     const doc = await (prisma as any).materialRequest.create({ data: {
-      requestNo, type: req.body.type || 'PURCHASE', source: req.body.source || 'MANUAL',
+      requestNo, type, source,
       requiredBy: req.body.requiredBy ? new Date(req.body.requiredBy) : undefined,
       requestedById: (req as any).user?.id, costCenterId: req.body.costCenterId || undefined,
-      projectId: req.body.projectId || undefined, notes: req.body.notes || req.body.terms || undefined,
+      projectId: source === 'PROJECT' ? req.body.projectId : (req.body.projectId || undefined), notes: req.body.notes || req.body.terms || undefined,
       items: { create: items },
-    }, include: { items: { include: { product: true, warehouse: true } } } });
+    }, include: { items: { include: { product: true, warehouse: true } }, project: { select: { id: true, name: true } } } });
     return success(res, doc, 'Material request created', 201);
   } catch (err: any) { return handlePrismaError(res, err); }
 };
@@ -144,12 +153,14 @@ export const createMaterialRequestsFromReorder = async (_req: Request, res: Resp
   try {
     const lowStock = await prisma.stockLevel.findMany({ include: { product: true, warehouse: true } });
     const rows = lowStock.filter((row: any) => new D(row.quantity || 0).minus(row.reservedQty || 0).lte(row.product.reorderLevel || row.product.minStockLevel || 0) && new D(row.product.reorderQty || 0).gt(0));
-    if (!rows.length) return success(res, [], 'No reorder material requests needed');
-    const docs = [];
-    for (const row of rows) {
-      docs.push(await (prisma as any).materialRequest.create({ data: { requestNo: await nextNo('materialRequest', 'requestNo', 'MR'), source: 'REORDER', requiredBy: new Date(), notes: `Auto-created from reorder level for ${row.product.sku}`, items: { create: [{ productId: row.productId, warehouseId: row.warehouseId, quantity: row.product.reorderQty }] } }, include: { items: true } }));
-    }
-    return success(res, docs, 'Reorder material requests created', 201);
+    if (!rows.length) return success(res, [], 'No items are below their reorder level');
+    // Skip items that already have an open reorder request, so pressing the button twice doesn't duplicate them.
+    const open = await (prisma as any).materialRequestItem.findMany({ where: { materialRequest: { source: 'REORDER', status: { in: ['DRAFT', 'SUBMITTED'] } } }, select: { productId: true, warehouseId: true } });
+    const openKeys = new Set(open.map((item: any) => `${item.productId}:${item.warehouseId || ''}`));
+    const pending = rows.filter((row: any) => !openKeys.has(`${row.productId}:${row.warehouseId || ''}`));
+    if (!pending.length) return success(res, [], 'All items below reorder level already have an open reorder request');
+    const doc = await (prisma as any).materialRequest.create({ data: { requestNo: await nextNo('materialRequest', 'requestNo', 'MR'), type: 'PURCHASE', source: 'REORDER', requiredBy: new Date(), requestedById: (_req as any).user?.id, notes: `Auto-created from reorder levels for ${pending.map((row: any) => row.product.sku).join(', ')}`, items: { create: pending.map((row: any) => ({ productId: row.productId, warehouseId: row.warehouseId, quantity: row.product.reorderQty })) } }, include: { items: true } });
+    return success(res, [doc], `Reorder material request created for ${pending.length} item${pending.length === 1 ? '' : 's'}`, 201);
   } catch (err: any) { return handlePrismaError(res, err); }
 };
 
@@ -217,8 +228,11 @@ export const compareSupplierQuotations = async (req: Request, res: Response) => 
 
 export const createPurchaseOrderFromSupplierQuotation = async (req: Request, res: Response) => {
   try {
-    const sq = await (prisma as any).supplierQuotation.findUnique({ where: { id: req.params.id }, include: { items: true } });
+    const sq = await (prisma as any).supplierQuotation.findUnique({ where: { id: req.params.id }, include: { items: true, rfq: true } });
     if (!sq) return error(res, 'Supplier quotation not found', 404);
+    if (sq.status !== 'SUBMITTED') return error(res, sq.status === 'SELECTED' ? 'A purchase order has already been created from this quotation' : 'Only a submitted quotation can be turned into a purchase order', 400);
+    const existingPo = await prisma.purchaseOrder.findFirst({ where: { status: { not: 'CANCELLED' }, OR: [{ supplierQuotationId: sq.id }, ...(sq.rfqId ? [{ rfqId: sq.rfqId }] : [])] } as any, select: { orderNo: true } });
+    if (existingPo) return error(res, `Purchase order ${existingPo.orderNo} already exists for this ${sq.rfqId ? 'RFQ' : 'quotation'}. Cancel it first to choose another supplier.`, 400);
     const deliveryDates = sq.items.map((item: any) => item.deliveryDate).filter(Boolean);
     req.body = {
       supplierId: sq.supplierId,
@@ -251,8 +265,18 @@ export const createPurchaseOrderFromSupplierQuotation = async (req: Request, res
         expectedDate: item.deliveryDate,
       })),
     };
-    return createPurchaseOrder(req, res);
-  } catch (err: any) { return handlePrismaError(res, err); }
+    const po = await insertPurchaseOrder(req.body);
+    // The chosen quotation becomes Selected; the other quotations of the same RFQ are marked Rejected.
+    await (prisma as any).supplierQuotation.update({ where: { id: sq.id }, data: { status: 'SELECTED' } });
+    if (sq.rfqId) {
+      await (prisma as any).supplierQuotation.updateMany({ where: { rfqId: sq.rfqId, id: { not: sq.id }, status: { in: ['DRAFT', 'SUBMITTED'] } }, data: { status: 'REJECTED' } });
+      await (prisma as any).requestForQuotation.update({ where: { id: sq.rfqId }, data: { status: 'CLOSED', selectionStatus: 'PO_CREATED', closedAt: new Date() } });
+    }
+    return success(res, po, 'Purchase order created from quotation', 201);
+  } catch (err: any) {
+    if (err?.status === 400) return error(res, err.message, 400);
+    return handlePrismaError(res, err);
+  }
 };
 
 
@@ -317,13 +341,12 @@ export const getPurchaseOrder = async (req: Request, res: Response) => {
   } catch (err: any) { return handlePrismaError(res, err); }
 };
 
-export const createPurchaseOrder = async (req: Request, res: Response) => {
-  try {
-    const { supplierId, date, expectedDate, items, notes, terms, currency, discount, shippingAmount, exchangeRate, ...links } = req.body;
-    const cleanItems = purchaseOrderItems(items);
-    if (!supplierId || !cleanItems.length) return error(res, 'Supplier and at least one item are required', 400);
-    const totals = documentTotals(cleanItems, discount, shippingAmount, exchangeRate || 1);
-    const po = await prisma.purchaseOrder.create({
+async function insertPurchaseOrder(body: any) {
+  const { supplierId, date, expectedDate, items, notes, terms, currency, discount, shippingAmount, exchangeRate, ...links } = body;
+  const cleanItems = purchaseOrderItems(items);
+  if (!supplierId || !cleanItems.length) throw Object.assign(new Error('Supplier and at least one item are required'), { status: 400 });
+  const totals = documentTotals(cleanItems, discount, shippingAmount, exchangeRate || 1);
+  return prisma.purchaseOrder.create({
       data: {
         ...links, orderNo: await generatePONo(), supplierId, date: date ? new Date(date) : new Date(), expectedDate: expectedDate ? new Date(expectedDate) : undefined,
         subtotal: Number(totals.subtotal), taxAmount: Number(totals.taxAmount), shippingAmount: Number(totals.shippingAmount), total: Number(totals.total), baseTotal: totals.baseTotal,
@@ -332,15 +355,31 @@ export const createPurchaseOrder = async (req: Request, res: Response) => {
       } as any,
       include: poInclude,
     });
-    return success(res, po, 'Purchase order created', 201);
-  } catch (err: any) { return handlePrismaError(res, err); }
+}
+
+export const createPurchaseOrder = async (req: Request, res: Response) => {
+  try {
+    return success(res, await insertPurchaseOrder(req.body), 'Purchase order created', 201);
+  } catch (err: any) {
+    if (err?.status === 400) return error(res, err.message, 400);
+    return handlePrismaError(res, err);
+  }
 };
 
+// PU-006: this route used to set any status with no checks. It now only cancels, with the same rules as the Cancel action;
+// submit, approve, send and close go through POST /purchase-orders/:id/:operation.
 export const updatePurchaseOrderStatus = async (req: Request, res: Response) => {
   try {
     const status = req.body.status;
-    const data: any = { status, workflowStatus: status === 'CONFIRMED' ? 'SUBMITTED' : status === 'CANCELLED' ? 'CANCELLED' : 'DRAFT', submittedAt: status === 'CONFIRMED' ? new Date() : undefined, cancelledAt: status === 'CANCELLED' ? new Date() : undefined };
-    return success(res, await prisma.purchaseOrder.update({ where: { id: req.params.id }, data, include: poInclude }), 'Purchase order status updated');
+    if (status !== 'CANCELLED') return error(res, 'Use the purchase order actions (Submit, Approve, Email, Close) to change its status', 400);
+    const po = await prisma.purchaseOrder.findUnique({ where: { id: req.params.id }, include: { receipts: { select: { status: true } } } });
+    if (!po) return error(res, 'Purchase order not found', 404);
+    if (po.status === 'CANCELLED') return error(res, 'Purchase order is already cancelled', 400);
+    if (po.status === 'RECEIVED') return error(res, 'A fully received or closed purchase order cannot be cancelled', 400);
+    if (po.receipts.some((r: any) => r.status === 'SUBMITTED')) return error(res, 'Cancel or return submitted receipts before cancelling PO', 400);
+    if (po.receipts.some((r: any) => r.status === 'DRAFT')) return error(res, 'Delete or cancel the draft receipts of this PO first', 400);
+    const data: any = { status: 'CANCELLED', workflowStatus: 'CANCELLED', cancelledAt: new Date() };
+    return success(res, await prisma.purchaseOrder.update({ where: { id: req.params.id }, data, include: poInclude }), 'Purchase order cancelled');
   } catch (err: any) { return handlePrismaError(res, err); }
 };
 
@@ -349,6 +388,8 @@ export const deletePurchaseOrder = async (req: Request, res: Response) => {
     const po = await prisma.purchaseOrder.findUnique({ where: { id: req.params.id } });
     if (!po) return error(res, 'Purchase order not found', 404);
     if (po.status !== 'DRAFT') return error(res, 'Only draft orders can be deleted', 400);
+    // PU-005: a PO that was submitted and is waiting for approval is still DRAFT, but it is no longer editable or deletable.
+    if (po.submittedAt || po.approvalInstanceId) return error(res, 'This purchase order is submitted and waiting for approval. It cannot be deleted.', 400);
     await prisma.purchaseOrder.delete({ where: { id: req.params.id } });
     return success(res, null, 'Purchase order deleted');
   } catch (err: any) { return handlePrismaError(res, err); }
@@ -363,6 +404,9 @@ export const createPurchaseReceipt = async (req: Request, res: Response) => {
     if (req.body.purchaseOrderId) return success(res, await createPurchaseReceiptFromOrder(req.body.purchaseOrderId, req.body), 'Purchase receipt created from PO', 201);
     const items = purchaseReceiptItems(req.body.items || []);
     if (!req.body.supplierId || !items.length) return error(res, 'Supplier and at least one receipt item are required', 400);
+    const batchProducts = await prisma.product.findMany({ where: { id: { in: items.map((item: any) => item.productId) }, hasBatchNo: true }, select: { id: true, sku: true, name: true } });
+    const missingBatch = batchProducts.find(product => items.some((item: any) => item.productId === product.id && !item.batchNo));
+    if (missingBatch) return error(res, `Batch number is required for ${missingBatch.sku || missingBatch.name}`, 400);
     const totals = documentTotals(items.map((item: any) => ({ quantity: item.receivedQty || item.quantity, rate: item.rate })));
     return success(res, await (prisma as any).purchaseReceipt.create({ data: {
       receiptNo: await nextNo('purchaseReceipt', 'receiptNo', 'PREC'), supplierId: req.body.supplierId,
@@ -401,12 +445,23 @@ export const createQualityInspection = async (req: Request, res: Response) => {
   try {
     if (!req.body.purchaseReceiptId && !req.body.productId) return error(res, 'Purchase receipt or product is required', 400);
     const inspectedQty = Number(req.body.inspectedQty || 0);
-    const acceptedQty = Number(req.body.acceptedQty || 0);
-    const rejectedQty = Number(req.body.rejectedQty || 0);
-    if (acceptedQty + rejectedQty > inspectedQty) return error(res, 'Accepted and rejected quantities cannot exceed inspected quantity', 400);
+    if (!(inspectedQty > 0)) return error(res, 'Inspected quantity must be greater than zero', 400);
+    // PU-011: an inspection is always for one product. With a receipt, the product must be on it; if the receipt has
+    // only one product it is picked automatically.
+    let productId = req.body.productId || undefined;
+    if (req.body.purchaseReceiptId) {
+      const receipt = await (prisma as any).purchaseReceipt.findUnique({ where: { id: req.body.purchaseReceiptId }, include: { items: true } });
+      if (!receipt) return error(res, 'Purchase receipt not found', 404);
+      const receiptProducts = [...new Set(receipt.items.map((item: any) => item.productId))] as string[];
+      if (!productId && receiptProducts.length === 1) productId = receiptProducts[0];
+      if (!productId) return error(res, 'Choose the product to inspect', 400);
+      if (!receiptProducts.includes(productId)) return error(res, 'The product is not on this purchase receipt', 400);
+      const received = receipt.items.filter((item: any) => item.productId === productId).reduce((sum: any, item: any) => sum.plus(item.receivedQty || 0), new D(0));
+      if (new D(inspectedQty).gt(received)) return error(res, `Inspected quantity cannot exceed the received quantity (${received})`, 400);
+    }
     return success(res, await (prisma as any).qualityInspection.create({ data: {
       inspectionNo: await nextNo('qualityInspection', 'inspectionNo', 'QI'), purchaseReceiptId: req.body.purchaseReceiptId || undefined,
-      productId: req.body.productId || undefined, inspectedQty, acceptedQty, rejectedQty,
+      productId, inspectedQty, acceptedQty: 0, rejectedQty: 0,
       inspectedById: (req as any).user?.id, remarks: req.body.remarks || req.body.notes || req.body.terms || undefined,
     }, include: { purchaseReceipt: true, product: true } }), 'Quality inspection created', 201);
   }
@@ -416,14 +471,13 @@ export const updateQualityInspection = async (req: Request, res: Response) => {
   try {
     const row = await (prisma as any).qualityInspection.findUnique({ where: { id: req.params.id } });
     if (!row) return error(res, 'Quality inspection not found', 404);
+    // PU-011: the decision (quantities and status) is recorded only through POST /quality-inspections/:id/complete,
+    // which checks accepted + rejected + deviation = inspected. This route only edits notes.
+    if (req.body.status !== undefined || req.body.acceptedQty !== undefined || req.body.rejectedQty !== undefined) return error(res, 'Use Complete inspection to record accepted, rejected and deviation quantities', 400);
     const data: any = {};
-    if (req.body.status) data.status = req.body.status;
     if (req.body.remarks !== undefined) data.remarks = req.body.remarks;
     if (req.body.deviationReason !== undefined) data.deviationReason = req.body.deviationReason;
     if (req.body.certificateNo !== undefined) data.certificateNo = req.body.certificateNo;
-    if (req.body.acceptedQty !== undefined) data.acceptedQty = Number(req.body.acceptedQty);
-    if (req.body.rejectedQty !== undefined) data.rejectedQty = Number(req.body.rejectedQty);
-    if (data.status) data.approvedById = (req as any).user?.id;
     const updated = await (prisma as any).qualityInspection.update({ where: { id: req.params.id }, data, include: { purchaseReceipt: { include: { purchaseOrder: { include: { supplier: true } } } }, product: true } });
     return success(res, updated, 'Quality inspection updated');
   } catch (err: any) { return handlePrismaError(res, err); }
@@ -431,12 +485,16 @@ export const updateQualityInspection = async (req: Request, res: Response) => {
 
 
 
-export const getLandedCostVouchers = async (req: Request, res: Response) => list(res, 'landedCostVoucher', req, {}, { purchaseReceipt: true, charges: true, allocations: true });
+export const getLandedCostVouchers = async (req: Request, res: Response) => list(res, 'landedCostVoucher', req, {}, { purchaseReceipt: { include: { items: { include: { product: { select: { name: true, sku: true } } } } } }, charges: true, allocations: true });
 export const createLandedCostVoucher = async (req: Request, res: Response) => {
   try {
     const charges = req.body.charges || [];
     const totalCharges = charges.reduce((sum: any, c: any) => sum.plus(c.amount || 0), new D(0));
     if (!req.body.purchaseReceiptId || !charges.length || totalCharges.lte(0)) return error(res, 'Purchase receipt and at least one positive landed charge are required', 400);
+    if (charges.some((charge: any) => Number(charge.amount) < 0)) return error(res, 'Landed charges cannot be negative', 400);
+    const basis = String(req.body.allocationBasis || 'VALUE').toUpperCase();
+    if (!['VALUE', 'QUANTITY'].includes(basis)) return error(res, 'Allocation basis must be Value or Quantity', 400);
+    req.body.allocationBasis = basis;
     const cleanCharges = charges.filter((charge: any) => Number(charge.amount) > 0).map((charge: any) => ({ type: charge.type || 'OTHER', description: charge.description || undefined, amount: charge.amount, accountId: charge.accountId || undefined }));
     const doc = await (prisma as any).landedCostVoucher.create({ data: {
       voucherNo: await nextNo('landedCostVoucher', 'voucherNo', 'LCV'), purchaseReceiptId: req.body.purchaseReceiptId,
@@ -450,12 +508,27 @@ export const updateLandedCostVoucherStatus = async (req: Request, res: Response)
   try {
     const doc = await (prisma as any).landedCostVoucher.findUnique({ where: { id: req.params.id }, include: { purchaseReceipt: { include: { items: true } }, charges: true } });
     if (!doc) return error(res, 'Landed cost voucher not found', 404);
-    if (req.body.status !== 'SUBMITTED') return success(res, await (prisma as any).landedCostVoucher.update({ where: { id: req.params.id }, data: { status: req.body.status } }));
-    const totalBase = doc.allocationBasis === 'QUANTITY' ? doc.purchaseReceipt.items.reduce((s: any, i: any) => s.plus(i.acceptedQty || i.receivedQty || 0), new D(0)) : doc.purchaseReceipt.items.reduce((s: any, i: any) => s.plus(new D(i.acceptedQty || i.receivedQty || 0).mul(i.rate || 0)), new D(0));
+    // PU-013: a voucher is allocated once. Re-submitting used to add the charges to the items again.
+    if (doc.status !== 'DRAFT') return error(res, `This landed cost voucher is already ${String(doc.status).toLowerCase()}`, 400);
+    if (req.body.status !== 'SUBMITTED') {
+      if (req.body.status !== 'CANCELLED') return error(res, 'A draft voucher can only be submitted or cancelled', 400);
+      return success(res, await (prisma as any).landedCostVoucher.update({ where: { id: req.params.id }, data: { status: 'CANCELLED' } }), 'Landed cost voucher cancelled');
+    }
+    const qtyOf = (i: any) => new D(i.acceptedQty || i.receivedQty || 0);
+    const basisOf = (i: any) => doc.allocationBasis === 'QUANTITY' ? qtyOf(i) : qtyOf(i).mul(i.rate || 0);
+    const totalBase = doc.purchaseReceipt.items.reduce((s: any, i: any) => s.plus(basisOf(i)), new D(0));
+    if (!totalBase.gt(0)) return error(res, `The receipt has no ${doc.allocationBasis === 'QUANTITY' ? 'quantity' : 'value'} to spread the charges over`, 400);
+    // Shares are rounded to paise; the last line takes the remainder so the shares always add up to the total charges.
+    const items = doc.purchaseReceipt.items;
+    let allocated = new D(0);
+    const shares = items.map((item: any, index: number) => {
+      const share = index === items.length - 1 ? new D(doc.totalCharges).minus(allocated) : new D(doc.totalCharges).mul(basisOf(item)).div(totalBase).toDecimalPlaces(2);
+      allocated = allocated.plus(share);
+      return share;
+    });
     await prisma.$transaction(async (tx: any) => {
-      for (const item of doc.purchaseReceipt.items) {
-        const basis = doc.allocationBasis === 'QUANTITY' ? new D(item.acceptedQty || item.receivedQty || 0) : new D(item.acceptedQty || item.receivedQty || 0).mul(item.rate || 0);
-        const share = totalBase.gt(0) ? new D(doc.totalCharges).mul(basis).div(totalBase) : new D(0);
+      for (const [index, item] of items.entries()) {
+        const share = shares[index];
         await tx.landedCostAllocation.create({ data: { landedCostVoucherId: doc.id, purchaseReceiptItemId: item.id, amount: share } });
         await tx.purchaseReceiptItem.update({ where: { id: item.id }, data: { landedCostShare: { increment: share }, valuationRate: new D(item.valuationRate || item.rate || 0).plus(new D(item.acceptedQty || 1).gt(0) ? share.div(item.acceptedQty || 1) : 0) } });
       }

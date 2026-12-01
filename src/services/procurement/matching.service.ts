@@ -10,11 +10,17 @@ export async function runThreeWayMatch(invoiceId: string, tx: any = prisma) {
   if (!invoice.purchaseOrder || !invoice.purchaseReceipt) throw new Error('Three-way match requires both purchase order and GRN');
   const settings = await tx.buyingSettings.findFirst({ where: { OR: [{ companyId: invoice.companyId }, { companyId: null }] }, orderBy: { companyId: 'desc' } }) || { rateTolerancePercent: 0, quantityTolerancePercent: 0, taxTolerancePercent: 0 };
   const rateTolerance = new D(settings.rateTolerancePercent || 0), quantityTolerance = new D(settings.quantityTolerancePercent || 0), taxTolerance = new D(settings.taxTolerancePercent || 0);
+  // A PO can list the same product on several lines (for example at different rates). The invoice line is compared with
+  // the PO line of that product whose rate is closest, and quantities are compared per product (all invoice lines of the
+  // product against all accepted GRN quantity of the product).
+  const invoiceQtyByProduct = new Map<string, Prisma.Decimal>();
+  for (const line of invoice.items) invoiceQtyByProduct.set(line.productId, (invoiceQtyByProduct.get(line.productId) || new D(0)).plus(line.quantity || 0));
   const lines = invoice.items.map((line: any) => {
-    const po = invoice.purchaseOrder.items.find((item: any) => item.productId === line.productId);
+    const candidates = invoice.purchaseOrder.items.filter((item: any) => item.productId === line.productId);
+    const po = candidates.sort((a: any, b: any) => Math.abs(Number(a.unitPrice) - Number(line.unitPrice)) - Math.abs(Number(b.unitPrice) - Number(line.unitPrice)))[0];
     const receipts = invoice.purchaseReceipt.items.filter((item: any) => item.productId === line.productId);
-    const poQty = new D(po?.quantity || 0), poRate = new D(po?.unitPrice || 0), grnAcceptedQty = receipts.reduce((sum: Prisma.Decimal, item: any) => sum.plus(item.acceptedQty || 0), new D(0));
-    const invoiceQty = new D(line.quantity || 0), invoiceRate = new D(line.unitPrice || 0), poTaxRate = new D(po?.taxRate || 0), invoiceTaxRate = new D(line.taxRate || 0);
+    const poQty = candidates.reduce((sum: Prisma.Decimal, item: any) => sum.plus(item.quantity || 0), new D(0)), poRate = new D(po?.unitPrice || 0), grnAcceptedQty = receipts.reduce((sum: Prisma.Decimal, item: any) => sum.plus(item.acceptedQty || 0), new D(0));
+    const invoiceQty = invoiceQtyByProduct.get(line.productId) || new D(0), invoiceRate = new D(line.unitPrice || 0), poTaxRate = new D(po?.taxRate || 0), invoiceTaxRate = new D(line.taxRate || 0);
     const quantityVariance = invoiceQty.minus(grnAcceptedQty), rateVariance = invoiceRate.minus(poRate), taxVariance = invoiceTaxRate.minus(poTaxRate);
     const problems: string[] = [];
     if (!po) problems.push('Item is not on purchase order');

@@ -148,6 +148,8 @@ export async function createPurchaseReceiptFromOrder(orderId: string, body: any 
     if (!['SENT', 'CONFIRMED', 'RECEIVING'].includes(order.status)) throw new Error('Only an open confirmed purchase order can be received');
     const receiptNo = await nextNo('purchaseReceipt', 'receiptNo', 'PREC', tx);
     const requested = new Map((Array.isArray(body.items) ? body.items : []).map((line: any) => [String(line.purchaseOrderItemId || line.id), line]));
+    const settings = await tx.buyingSettings.findFirst({ where: { OR: [{ companyId: order.companyId }, { companyId: null }] }, orderBy: { companyId: 'desc' } });
+    const allowancePercent = new D(settings?.overReceiptAllowancePercent || 0);
     let fallbackWarehouseId: string | undefined;
     const needsFallbackWarehouse = order.items.some((item: any) => !item.product.defaultWarehouseId);
     if (!body.warehouseId && needsFallbackWarehouse) {
@@ -165,8 +167,13 @@ export async function createPurchaseReceiptFromOrder(orderId: string, body: any 
       const rejected = new D(input?.rejectedQty || 0);
       const received = accepted.plus(rejected);
       if (accepted.lt(0) || rejected.lt(0)) throw new Error(`${item.product.name}: quantities cannot be negative`);
-      if (received.gt(open)) throw new Error(`${item.product.name}: received quantity ${received} exceeds remaining ${open}`);
+      const allowance = new D(item.quantity).mul(allowancePercent).div(100);
+      if (received.gt(open.plus(allowance))) throw new Error(allowance.gt(0)
+        ? `${item.product.name}: received quantity ${received} exceeds remaining ${open} plus the ${allowancePercent}% over-receipt allowance (${open.plus(allowance)})`
+        : `${item.product.name}: received quantity ${received} exceeds remaining ${open}`);
       if (received.lte(0)) return [];
+      // PU-010: a batch-tracked item needs its batch number when the receipt is saved, not only when it is submitted.
+      if (item.product.hasBatchNo && accepted.gt(0) && !input?.batchNo) throw new Error(`Batch number is required for ${item.product.sku || item.product.name}`);
       const warehouseId = input?.warehouseId || body.warehouseId || item.product.defaultWarehouseId || fallbackWarehouseId;
       if (!warehouseId) throw new Error(`${item.product.name}: receiving warehouse is required. Set a default warehouse for this product, or mark one warehouse as default.`);
       return [{ purchaseOrderItemId: item.id, productId: item.productId, warehouseId, description: item.description, receivedQty: received, acceptedQty: accepted, rejectedQty: rejected, rate: item.unitPrice, valuationRate: item.unitPrice, uom: item.uom, stockUom: item.stockUom, conversionFactor: item.conversionFactor || 1, supplierBatchNo: input?.supplierBatchNo, batchNo: input?.batchNo, serialNo: input?.serialNo }];
@@ -203,6 +210,16 @@ export async function submitPurchaseReceipt(receiptId: string, context: { tenant
     const settings = await tx.buyingSettings.findFirst({ where: { OR: [{ companyId: receipt.companyId }, { companyId: null }] }, orderBy: { companyId: 'desc' } });
     const inspectionRequired = receipt.items.some((item: any) => item.product.receiptInspectionRequired);
     if (settings?.requireInspectionForConfiguredItems && inspectionRequired && !receipt.inspectionCompleted) throw new Error('Incoming inspection must be completed before GRN submission');
+    if (receipt.purchaseOrder) {
+      const allowancePercent = new D(settings?.overReceiptAllowancePercent || 0);
+      for (const item of receipt.items) {
+        const poItem = receipt.purchaseOrder.items.find((line: any) => line.id === item.purchaseOrderItemId);
+        if (!poItem) continue;
+        const limit = new D(poItem.quantity).mul(new D(1).plus(allowancePercent.div(100))).minus(poItem.shortClosedQty || 0);
+        const after = new D(poItem.acceptedQty || 0).plus(item.acceptedQty || 0);
+        if (after.gt(limit)) throw new Error(`${item.product.name}: accepting ${item.acceptedQty} would take the received quantity to ${after}, above the ordered ${poItem.quantity}${allowancePercent.gt(0) ? ` plus the ${allowancePercent}% allowance` : ''}`);
+      }
+    }
     for (const item of receipt.items) {
       let batchId;
       if (item.product.hasBatchNo) {
@@ -353,4 +370,4 @@ export async function cancelVoucher(model: string, id: string, voucherType?: any
 
 export const poInclude = { supplier: true, items: { include: { product: true } }, invoices: true, receipts: true, payments: true };
 export const purchaseReceiptInclude = { supplier: true, purchaseOrder: true, items: { include: { product: true, warehouse: true } }, qualityInspections: true, landedCostVouchers: true };
-export const purchaseInvoiceInclude = { supplier: true, purchaseOrder: true, purchaseReceipt: true, items: { include: { product: true } }, payments: true };
+export const purchaseInvoiceInclude = { supplier: true, purchaseOrder: true, purchaseReceipt: true, items: { include: { product: true } }, payments: true, match: { select: { id: true, status: true, explanation: true } } };
