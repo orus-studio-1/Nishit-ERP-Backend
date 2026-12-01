@@ -2602,6 +2602,31 @@ model CrmIntegrationAccount {
   @@index([companyId, provider, status])
 }
 
+model MailAccount {
+  id                    String   @id @default(cuid())
+  companyId             String
+  userId                String
+  email                 String
+  refreshTokenEncrypted String
+  status                String   @default("ACTIVE")
+  lastSyncedAt          DateTime?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([userId, email])
+  @@index([companyId, userId, status])
+}
+
+model MailOAuthState {
+  state     String   @id
+  companyId String
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
 model CrmExportJob {
   id            String    @id @default(cuid())
   companyId     String
