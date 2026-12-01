@@ -36,6 +36,7 @@ import platformRoutes from './routes/platform.routes';
 import incentiveRoutes from './routes/incentives.routes';
 import tallyRoutes from './routes/tally.routes';
 import tallyAgentRoutes from './routes/tallyAgent.routes';
+import mailRoutes from './routes/mail.routes';
 import { idempotency, mutationAudit, requestContext } from './middleware/platform';
 import { runDueSubscriptionsJob } from './controllers/invoicingExtras.controller';
 import prisma from './lib/prisma';
@@ -161,6 +162,7 @@ app.use('/api/v1/incentives', incentiveRoutes);
 if (tallyEnabled) app.use('/api/v1/tally', tallyRoutes);
 if (tallyEnabled) app.use('/api/v1/tally/agent', tallyAgentRoutes);
 app.use('/api/v1/platform', platformRoutes);
+app.use('/api/v1/mail', mailRoutes);
 
 app.get('/health', (req, res) => {
   prisma.$queryRaw`SELECT 1`
